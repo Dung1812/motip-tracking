@@ -1,34 +1,26 @@
 """Giao diện MOTIP Tracking bằng Streamlit, có đăng nhập hai vai trò.
 
 Chạy: streamlit run app.py
-- Người dùng (user): chỉ tải video lên, chạy tracking, tải kết quả.
+- Người dùng (user): tải video, chọn detector và phương pháp tracking, xem và tải kết quả.
 - Quản trị (admin): thêm trang Quản trị để chỉnh cấu hình và quản lý tài khoản.
 Tạo admin đầu tiên: python tao_tai_khoan.py admin --role admin
 """
 
 import os
 import tempfile
+import time
 
 import cv2
 import streamlit as st
 
-from app_settings import TRACKER_TYPES, load_settings, save_settings
+from app_settings import load_settings, save_settings
 from auth import ROLES, add_user, delete_user, load_users, register_user, verify_login
-from mock_pipeline import MockPipeline
+from detectors import DETECTORS
+from pipeline import build_pipeline
+from trackers import TRACKERS
 from video_export import VideoExporter, output_paths
 
 st.set_page_config(page_title="MOTIP Tracking", page_icon="🎯", layout="wide")
-
-
-def get_pipeline(settings):
-    """Tạo pipeline theo cấu hình của admin.
-    Sau này thêm nhánh "motip": return Pipeline(settings)  (detector TV1 + tracker TV2 + ID Decoder TV3)"""
-    if settings["tracker_type"] == "mock":
-        return MockPipeline(checkpoint_path=settings["det_checkpoint"],
-                            num_objects=settings["num_objects"],
-                            miss_tolerance=settings["miss_tolerance"],
-                            show_lost=settings["show_lost"])
-    raise RuntimeError("Mô hình MOTIP thật chưa được tích hợp. Admin hãy chọn chế độ Giả lập.")
 
 
 # =====================================================================
@@ -81,9 +73,28 @@ def login_page():
 # =====================================================================
 # Trang xử lý video (cả user và admin đều thấy)
 # =====================================================================
+TRACKER_HELP = {
+    "sort": "Dự đoán vị trí tiếp theo của mỗi người bằng bộ lọc Kalman, rồi ghép với khung mới "
+            "theo độ chồng lấn. Chỉ dùng khung có điểm cao.",
+    "bytetrack": "Giống Kalman filter nhưng ghép hai lượt: lượt 2 dùng cả khung điểm thấp "
+                 "(người bị che một phần), nên ít mất dấu hơn.",
+    "motip": "Dự đoán ID bằng mô hình học sâu của MOTIP. Đang phát triển.",
+}
+
+
 def process_page(settings):
     st.header("Theo dõi đối tượng trong video")
-    uploaded = st.file_uploader("Tải video lên", type=["mp4", "avi", "mov"])
+
+    c1, c2 = st.columns(2)
+    detector_name = c1.selectbox("Detector (phát hiện người)", list(DETECTORS),
+                                 format_func=DETECTORS.get, index=1)
+    tracker_name = c2.selectbox("Phương pháp tracking (gán và giữ ID)", list(TRACKERS),
+                                format_func=TRACKERS.get, index=1)
+    c2.caption(TRACKER_HELP[tracker_name])
+    show_trajectory = st.checkbox("Vẽ quỹ đạo di chuyển của từng ID", value=True)
+
+    uploaded = st.file_uploader("Tải video lên (trên điện thoại có thể quay mới bằng camera)",
+                                type=["mp4", "avi", "mov"])
 
     if uploaded is not None:
         tmp_dir = tempfile.mkdtemp()
@@ -101,34 +112,41 @@ def process_page(settings):
         total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         cap.release()
 
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Kích thước", f"{width}x{height}")
-        c2.metric("FPS", f"{fps:.0f}")
-        c3.metric("Số frame", total)
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Kích thước", f"{width}x{height}")
+        m2.metric("FPS", f"{fps:.0f}")
+        m3.metric("Số frame", total)
 
         if st.button("Chạy tracking", type="primary"):
-            run_tracking(input_path, uploaded.name, tmp_dir, fps, width, height, total, settings)
+            video = {"path": input_path, "name": uploaded.name, "dir": tmp_dir,
+                     "fps": fps, "width": width, "height": height, "total": total}
+            run_tracking(video, detector_name, tracker_name, show_trajectory, settings)
 
     show_result()
+    show_history()
 
 
-def run_tracking(input_path, video_name, tmp_dir, fps, width, height, total, settings):
-    out_video, out_txt = output_paths(video_name, tmp_dir)
+def run_tracking(video, detector_name, tracker_name, show_trajectory, settings):
+    out_video, out_txt = output_paths(video["name"], video["dir"])
     try:
-        pipeline = get_pipeline(settings)
+        with st.spinner("Đang chuẩn bị mô hình..."):
+            pipeline = build_pipeline(detector_name, tracker_name, settings)
     except Exception as e:
         st.error(f"Không khởi tạo được mô hình: {e}")
         return
 
     pipeline.reset()
-    exporter = VideoExporter(out_video, out_txt, fps, width, height)
+    exporter = VideoExporter(out_video, out_txt, video["fps"], video["width"], video["height"],
+                             show_trajectory=show_trajectory)
+    total = video["total"]
     progress = st.progress(0, text="Đang xử lý...")
     preview = st.empty()
     count_box = st.empty()
 
-    cap = cv2.VideoCapture(input_path)
+    cap = cv2.VideoCapture(video["path"])
     frame_idx = 0
     all_ids, max_count, new_count = set(), 0, 0      # thống kê tracking
+    start = time.time()
     try:
         while True:
             ok, frame = cap.read()
@@ -156,11 +174,14 @@ def run_tracking(input_path, video_name, tmp_dir, fps, width, height, total, set
         cap.release()
         exporter.close()
 
+    elapsed = time.time() - start
     progress.progress(1.0, text="Xong")
-    st.session_state["result"] = {"video": out_video, "txt": out_txt,
-                                  "frames": frame_idx, "codec": exporter.codec,
-                                  "unique_ids": len(all_ids), "max_count": max_count,
-                                  "new_count": new_count}
+    result = {"video": out_video, "txt": out_txt, "frames": frame_idx, "codec": exporter.codec,
+              "unique_ids": len(all_ids), "max_count": max_count, "new_count": new_count,
+              "detector": DETECTORS[detector_name], "tracker": TRACKERS[tracker_name],
+              "speed": frame_idx / elapsed if elapsed > 0 else 0.0, "file": video["name"]}
+    st.session_state["result"] = result
+    st.session_state.setdefault("history", []).append(result)
 
 
 def show_result():
@@ -168,13 +189,14 @@ def show_result():
     if not result:
         return
     st.subheader("Kết quả tracking")
-    st.success(f"Đã xử lý {result['frames']} frame.")
-    m1, m2, m3 = st.columns(3)
+    st.success(f"Đã xử lý {result['frames']} frame bằng {result['detector']} + {result['tracker']}.")
+    m1, m2, m3, m4 = st.columns(4)
     m1.metric("Tổng số ID khác nhau", result["unique_ids"],
               help="Số đối tượng riêng biệt hệ thống đã theo dõi trong cả video")
     m2.metric("Nhiều nhất trong 1 frame", result["max_count"])
     m3.metric("Số lần tạo ID mới", result["new_count"],
               help="Lớn hơn số người thật trong video nghĩa là có người bị gán lại ID mới")
+    m4.metric("Tốc độ xử lý", f"{result['speed']:.1f} frame/giây")
     if result["codec"] == "avc1":
         st.video(result["video"])
     else:
@@ -187,63 +209,76 @@ def show_result():
                            mime="text/plain")
 
 
+def show_history():
+    """Bảng so sánh các lần chạy trong phiên đăng nhập này (đổi detector/tracker rồi chạy lại)."""
+    history = st.session_state.get("history", [])
+    if len(history) < 2:
+        return
+    st.subheader("So sánh các lần chạy")
+    st.table([{"Video": h["file"], "Detector": h["detector"], "Tracking": h["tracker"],
+               "Tổng số ID": h["unique_ids"], "Số lần tạo ID mới": h["new_count"],
+               "Tốc độ (frame/giây)": round(h["speed"], 1)} for h in history])
+
+
 # =====================================================================
 # Trang quản trị (chỉ admin thấy)
 # =====================================================================
 def admin_page(settings):
     st.header("Cấu hình hệ thống")
+    st.caption("Người dùng tự chọn detector và phương pháp tracking ở trang Xử lý video; "
+               "đây là thông số chi tiết của từng khâu.")
     with st.form("settings"):
-        st.subheader("1. Detector (TV1) - phát hiện người trong từng frame")
-        det_checkpoint = st.text_input("Checkpoint detector / full MOTIP", settings["det_checkpoint"])
+        st.subheader("1. Detector")
+        det_weights = st.text_input("File trọng số riêng (để trống để dùng bản mặc định)",
+                                    settings["det_weights"],
+                                    help="Ví dụ file YOLO26 TV1 đã huấn luyện thêm trên DanceTrack")
         c1, c2 = st.columns(2)
-        det_thresh = c1.slider("Ngưỡng phát hiện (DET_THRESH)", 0.0, 1.0,
-                               float(settings["det_thresh"]), 0.05,
-                               help="Bỏ các khung có độ tự tin thấp hơn ngưỡng này")
-        max_detections = c2.number_input("Số khung tối đa mỗi frame", 1, 300,
-                                         int(settings["max_detections"]))
-        c3, c4 = st.columns(2)
-        max_long_side = c3.number_input("Cạnh dài ảnh đầu vào (pixel)", 320, 1920,
-                                        int(settings["max_long_side"]), 80,
-                                        help="Giảm xuống để chạy nhanh hơn trên CPU")
-        device = c4.selectbox("Thiết bị chạy mô hình", ["cpu", "cuda"],
+        imgsz = c1.number_input("Kích thước ảnh đầu vào (pixel)", 320, 1920,
+                                int(settings["imgsz"]), 32,
+                                help="Giảm xuống để chạy nhanh hơn trên CPU")
+        device = c2.selectbox("Thiết bị chạy mô hình", ["cpu", "cuda"],
+                              format_func={"cpu": "CPU", "cuda": "GPU (card NVIDIA)"}.get,
                               index=["cpu", "cuda"].index(settings["device"]))
 
-        st.subheader("2. Tracking (TV2 + TV3) - gán và giữ ID qua các frame")
-        tracker_type = st.selectbox("Bộ tracking", list(TRACKER_TYPES),
-                                    format_func=TRACKER_TYPES.get,
-                                    index=list(TRACKER_TYPES).index(settings["tracker_type"]))
-        id_checkpoint = st.text_input("Checkpoint ID Decoder (để trống nếu dùng full MOTIP)",
-                                      settings["id_checkpoint"])
-        c5, c6 = st.columns(2)
-        id_thresh = c5.slider("Ngưỡng gán ID cũ (ID_THRESH)", 0.0, 1.0,
-                              float(settings["id_thresh"]), 0.05,
-                              help="Xác suất tối thiểu để coi một phát hiện là người đã có ID")
-        newborn_thresh = c6.slider("Ngưỡng tạo ID mới (NEWBORN_THRESH)", 0.0, 1.0,
-                                   float(settings["newborn_thresh"]), 0.05,
-                                   help="Điểm tối thiểu để tạo một ID mới cho người mới xuất hiện")
+        st.subheader("2. Tracking")
+        c3, c4 = st.columns(2)
+        det_thresh = c3.slider("Kalman (SORT): ngưỡng nhận khung", 0.0, 1.0,
+                               float(settings["det_thresh"]), 0.05)
+        match_iou = c4.slider("Độ chồng lấn tối thiểu để ghép (IoU)", 0.05, 0.9,
+                              float(settings["match_iou"]), 0.05)
+        c5, c6, c7 = st.columns(3)
+        track_high = c5.slider("ByteTrack: ngưỡng khung điểm cao", 0.0, 1.0,
+                               float(settings["track_high_thresh"]), 0.05)
+        track_low = c6.slider("ByteTrack: ngưỡng khung điểm thấp", 0.0, 1.0,
+                              float(settings["track_low_thresh"]), 0.05)
+        newborn = c7.slider("ByteTrack: ngưỡng tạo ID mới", 0.0, 1.0,
+                            float(settings["newborn_thresh"]), 0.05)
         miss_tolerance = st.number_input("Số frame giữ track khi bị mất", 0, 300,
                                          int(settings["miss_tolerance"]),
                                          help="Bị che lâu hơn số frame này thì kết thúc track; "
                                               "khi hiện lại sẽ nhận ID mới")
         show_lost = st.checkbox("Vẽ cả track đang tạm mất (khung xám)", settings["show_lost"])
+        c8, c9 = st.columns(2)
+        id_checkpoint = c8.text_input("MOTIP: checkpoint ID Decoder", settings["id_checkpoint"])
+        id_thresh = c9.slider("MOTIP: ngưỡng gán ID cũ", 0.0, 1.0,
+                              float(settings["id_thresh"]), 0.05)
 
         st.subheader("3. Hệ thống")
-        num_objects = st.slider("Số đối tượng giả lập", 1, 6, int(settings["num_objects"]))
+        num_objects = st.slider("Số đối tượng của detector giả lập", 1, 6,
+                                int(settings["num_objects"]))
         allow_register = st.checkbox("Cho phép người dùng tự đăng ký tài khoản",
                                      settings["allow_register"])
 
         if st.form_submit_button("Lưu cấu hình", type="primary"):
             save_settings({
-                "det_checkpoint": det_checkpoint, "det_thresh": det_thresh,
-                "max_detections": int(max_detections), "max_long_side": int(max_long_side),
-                "device": device, "tracker_type": tracker_type, "id_checkpoint": id_checkpoint,
-                "id_thresh": id_thresh, "newborn_thresh": newborn_thresh,
-                "miss_tolerance": int(miss_tolerance), "show_lost": show_lost,
+                "det_weights": det_weights, "imgsz": int(imgsz), "device": device,
+                "det_thresh": det_thresh, "match_iou": match_iou,
+                "track_high_thresh": track_high, "track_low_thresh": track_low,
+                "newborn_thresh": newborn, "miss_tolerance": int(miss_tolerance),
+                "show_lost": show_lost, "id_checkpoint": id_checkpoint, "id_thresh": id_thresh,
                 "num_objects": num_objects, "allow_register": allow_register,
             })
             st.success("Đã lưu cấu hình.")
-    st.caption("Ở chế độ Giả lập, chỉ 'Số frame giữ track', 'Vẽ track tạm mất' và "
-               "'Số đối tượng giả lập' có tác dụng. Các thông số khác dùng khi ghép mô hình thật.")
 
     st.header("Quản lý tài khoản")
     users = load_users()

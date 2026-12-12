@@ -5,8 +5,10 @@ video kết quả là <sequence_name>_tracked.mp4.
 """
 
 import os
+from collections import defaultdict, deque
 
 import cv2
+import numpy as np
 
 DRAWN_STATES = ("new", "tracked")   # chỉ vẽ và ghi các state này
 
@@ -19,14 +21,24 @@ def output_paths(video_name, out_dir="."):
 
 
 def color_for_id(track_id):
-    """Mỗi ID một màu cố định, để cùng một vật thể luôn cùng màu."""
-    return ((37 * track_id) % 255, (17 * track_id) % 255, (97 * track_id) % 255)
+    """Mỗi ID một màu sáng cố định, để cùng một vật thể luôn cùng màu.
+    Sắc độ (hue) nhảy theo tỉ lệ vàng nên các ID liền nhau có màu khác hẳn nhau."""
+    hue = int((track_id * 0.618034 % 1.0) * 180)
+    b, g, r = cv2.cvtColor(np.uint8([[[hue, 220, 255]]]), cv2.COLOR_HSV2BGR)[0, 0]
+    return int(b), int(g), int(r)
 
 
-def draw_tracks(frame, tracks, lost_tracks=()):
+def draw_tracks(frame, tracks, lost_tracks=(), trails=None):
     """Vẽ box, ID và số đối tượng lên một bản sao của frame.
-    lost_tracks (nếu có) được vẽ màu xám, nét mảnh, ghi chữ 'mat' (đang tạm mất)."""
+    lost_tracks (nếu có) được vẽ màu xám, nét mảnh, ghi chữ 'mat' (đang tạm mất).
+    trails (nếu có): {track_id: [(x, y), ...]} vẽ quỹ đạo di chuyển của từng ID."""
     out = frame.copy()
+    if trails:
+        visible = {t["track_id"] for t in tracks}
+        for tid, points in trails.items():
+            if tid in visible and len(points) > 1:
+                pts = np.array(points, np.int32).reshape(-1, 1, 2)
+                cv2.polylines(out, [pts], False, color_for_id(tid), 2, cv2.LINE_AA)
     for t in lost_tracks:
         x1, y1, x2, y2 = [int(v) for v in t["bbox"]]
         cv2.rectangle(out, (x1, y1), (x2, y2), (160, 160, 160), 1)
@@ -54,7 +66,11 @@ def track_to_mot_line(frame_idx, t):
 class VideoExporter:
     """Mở file video và file txt đầu ra, ghi từng frame một."""
 
-    def __init__(self, out_video_path, out_txt_path, fps, width, height):
+    def __init__(self, out_video_path, out_txt_path, fps, width, height,
+                 show_trajectory=False, trail_length=40):
+        # Quỹ đạo: lưu tâm đáy khung (vị trí chân người) của tối đa trail_length frame gần nhất
+        self.show_trajectory = show_trajectory
+        self.trails = defaultdict(lambda: deque(maxlen=trail_length))
         # Thử H.264 ("avc1") trước vì trình duyệt phát được; máy không hỗ trợ thì dùng "mp4v"
         self.writer = None
         self.codec = None
@@ -73,7 +89,10 @@ class VideoExporter:
         """Vẽ kết quả lên frame, ghi frame vào video và ghi các dòng MOT."""
         active = [t for t in tracks if t.get("state", "tracked") in DRAWN_STATES]
         lost = [t for t in tracks if t.get("state") == "lost"]
-        drawn = draw_tracks(frame, active, lost)
+        for t in active:
+            x1, y1, x2, y2 = t["bbox"]
+            self.trails[t["track_id"]].append((int((x1 + x2) / 2), int(y2)))
+        drawn = draw_tracks(frame, active, lost, self.trails if self.show_trajectory else None)
         self.writer.write(drawn)
         for t in active:                       # file MOT chỉ ghi track new/tracked
             self.txt.write(track_to_mot_line(frame_idx, t))

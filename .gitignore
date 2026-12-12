@@ -182,3 +182,4 @@ cython_debug/
 ket_qua.*
 users.json
 settings.json
+*.pt
